@@ -1,0 +1,791 @@
+#!/usr/bin/env bash
+# agent-kit — AI agent project setup manager (skills, plugins, AGENTS.md)
+# Supports: Claude Code, Codex, Cursor
+# Usage: agent-kit [skills|instructions] ...
+
+set -euo pipefail
+
+AGENT_KIT_DIR="${AGENT_KIT_DIR:-$HOME/Projects/agent-kit}"
+CACHE_DIR="$HOME/.cache/agent-kit/repos"
+
+# Use current git repo root as project dir; fall back to agent-kit itself.
+GIT_PROJECT_DIR="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+PROJECT_SCOPE_FALLBACK=0
+if [[ -n "$GIT_PROJECT_DIR" ]]; then
+  PROJECT_DIR="$GIT_PROJECT_DIR"
+else
+  PROJECT_DIR="$AGENT_KIT_DIR"
+  PROJECT_SCOPE_FALLBACK=1
+fi
+CODEX_DIR="$PROJECT_DIR/.codex/skills"
+
+# Only ~/.cache here; agent skill directories are created after agent selection.
+mkdir -p "$CACHE_DIR"
+
+# ── Agent config (set after agent selection) ────────────────────────────────
+AGENT=""         # claude | codex | cursor
+SKILLS_DIR=""    # destination for skill symlinks/copies
+SETTINGS=""      # settings file path (claude only)
+COMPONENT=""     # skills | instructions
+
+# ── Registry ───────────────────────────────────────────────────────────────────
+# Columns: display_name | skill_id | type | source | subpath | agents
+#   type=skill  → source=github_repo, subpath=folder inside repo
+#   type=bundle → source=github_repo, subpath=parent dir containing multiple skills
+#   type=plugin → source=plugin@marketplace, subpath=github_repo (claude only)
+#   type=uipro  → UI/UX Pro Max via uipro-cli (source/subpath unused; needs npm / uipro)
+#   agents=all|claude|codex|cursor  (comma-separated or "all")
+declare -a REGISTRY=(
+  "Superpowers              |superpowers-bundle    |bundle |obra/superpowers  |skills                                         |all"
+  "Superpowers ZH           |superpowers-zh-bundle |bundle |jnMetaCode/superpowers-zh|skills                                  |all"
+  "BingX API                |bingx-api-skills      |bundle |BingX-API/api-ai-skills|skills                                  |all"
+  "Taste Skill              |taste-skill-bundle    |bundle |Leonxlnx/taste-skill|skills                                  |all"
+  "Keep Codex Fast          |keep-codex-fast       |skill  |vibeforge1111/keep-codex-fast|.                                      |all"
+  "GStack                   |gstack                |skill  |garrytan/gstack  |.                                              |all"
+  "Zeabur Skills            |zeabur-skills         |bundle |zeabur/zeabur-claude-plugin|skills                                |codex,cursor"
+  "Remotion                 |remotion              |skill  |remotion-dev/skills|skills/remotion                              |all"
+  "Find Skills              |find-skills           |skill  |vercel-labs/skills|skills/find-skills                           |all"
+  "Context7                 |context7-cli          |skill  |upstash/context7  |skills/context7-cli                            |all"
+  "Planning with Files      |planning-with-files   |skill  |othmanadi/planning-with-files|skills/planning-with-files        |all"
+  "Webapp Testing           |webapp-testing        |skill  |anthropics/skills |skills/webapp-testing                          |all"
+  "MCP Builder              |mcp-builder           |skill  |anthropics/skills |skills/mcp-builder                             |all"
+  "PPTX                     |pptx                  |skill  |anthropics/skills |skills/pptx                                    |all"
+  "Skill Creator            |skill-creator         |skill  |anthropics/skills |skills/skill-creator                           |all"
+  "UI UX Pro Max            |ui-ux-pro-max         |uipro  |                  |                                           |all"
+  "Code Review              |code-review           |plugin |code-review@claude-plugins-official|anthropics/claude-plugins-official|claude"
+  "Code Simplifier          |code-simplifier       |plugin |code-simplifier@claude-plugins-official|anthropics/claude-plugins-official|claude"
+  "Ralph Loop               |ralph-loop            |plugin |ralph-loop@claude-plugins-official|anthropics/claude-plugins-official|claude"
+  "Zeabur Plugin            |zeabur-plugin         |plugin |zeabur@zeabur     |zeabur/zeabur-claude-plugin                   |claude"
+)
+
+# Columns: display_name | template_id | source_path
+declare -a AGENTS_TEMPLATE_REGISTRY=(
+  "Agent Kit Guidelines     |agent-kit-guidelines  |$AGENT_KIT_DIR/AGENTS.md"
+  "Karpathy Skills          |karpathy-skills       |/Users/kunkun/Projects/andrej-karpathy-skills/AGENTS.md"
+)
+
+# ── Helpers ────────────────────────────────────────────────────────────────────
+trim() { echo "$1" | xargs; }
+
+entry_supports_agent() {
+  local agents="$1"
+  agents="$(trim "$agents")"
+  [[ "$agents" == "all" ]] && return 0
+  IFS=',' read -ra agent_list <<< "$agents"
+  for a in "${agent_list[@]}"; do
+    [[ "$(trim "$a")" == "$AGENT" ]] && return 0
+  done
+  return 1
+}
+
+skill_installed() { [[ -e "$SKILLS_DIR/$1" ]]; }
+
+is_skill_dir() { [[ -f "$1/SKILL.md" || -f "$1/skill.md" ]]; }
+
+# uipro-cli installs under the project root.
+uipro_marker_path() {
+  local sid="$1"
+  case "$AGENT" in
+    claude) echo "$PROJECT_DIR/.claude/skills/$sid" ;;
+    codex)  echo "$CODEX_DIR/$sid" ;;
+    cursor) echo "$PROJECT_DIR/.cursor/skills/$sid" ;;
+  esac
+}
+
+uipro_installed() {
+  local sid="$1"
+  [[ -d "$(uipro_marker_path "$sid")" ]]
+}
+
+_run_uipro() {
+  local subcmd="$1"
+  local ai="$2"
+  if command -v uipro &>/dev/null; then
+    (cd "$PROJECT_DIR" && uipro "$subcmd" --ai "$ai")
+  else
+    (cd "$PROJECT_DIR" && npm exec --yes --package=uipro-cli -- uipro "$subcmd" --ai "$ai")
+  fi
+}
+
+uipro_ai_for_agent() {
+  case "$AGENT" in
+    claude) echo claude ;;
+    codex)  echo codex ;;
+    cursor) echo cursor ;;
+  esac
+}
+
+show_project_scope() {
+  if [[ "$PROJECT_SCOPE_FALLBACK" -eq 1 ]]; then
+    echo "Warning: current directory is not inside a git repo."
+    echo "agent-kit will use fallback project: $PROJECT_DIR"
+    echo 'Run `git init` here if you want project-scoped skills for this folder.'
+  fi
+
+  echo "Project: $PROJECT_DIR"
+  case "$AGENT" in
+    claude) echo "Claude skills: $SKILLS_DIR" ;;
+    codex)  echo "Codex skills: $SKILLS_DIR" ;;
+    cursor) echo "Cursor skills: $SKILLS_DIR" ;;
+  esac
+  echo ""
+}
+
+plugin_installed() {
+  [[ "$AGENT" != "claude" ]] && return 1
+  local plugin_id="$1"
+  jq -e --arg p "$plugin_id" '.enabledPlugins[$p] == true' "$SETTINGS" &>/dev/null
+}
+
+bundle_all_installed() {
+  local repo="$1" subpath="$2"
+  local cache_dir="$CACHE_DIR/$(echo "$repo" | tr '/' '__')"
+  [[ -d "$cache_dir/$subpath" ]] || return 1
+  for skill_dir in "$cache_dir/$subpath"/*/; do
+    is_skill_dir "$skill_dir" || continue
+    skill_installed "$(basename "$skill_dir")" || return 1
+  done
+  return 0
+}
+
+item_status() {
+  local skill_id="$1" type="$2" source="$3" subpath="${4:-}"
+  if [[ "$type" == "plugin" ]]; then
+    plugin_installed "$source" && echo "installed" || echo "available"
+  elif [[ "$type" == "uipro" ]]; then
+    uipro_installed "$skill_id" && echo "installed" || echo "available"
+  elif [[ "$type" == "bundle" ]]; then
+    bundle_all_installed "$source" "$subpath" && echo "installed" || echo "available"
+  else
+    skill_installed "$skill_id" && echo "installed" || echo "available"
+  fi
+}
+
+ensure_repo() {
+  local repo="$1"
+  local dir="$CACHE_DIR/$(echo "$repo" | tr '/' '__')"
+  if [[ -d "$dir/.git" ]]; then
+    git -C "$dir" pull --quiet --ff-only 2>/dev/null || true
+  else
+    echo "  ↓ Cloning $repo..." >&2
+    git clone --depth=1 "https://github.com/$repo.git" "$dir" --quiet
+  fi
+  echo "$dir"
+}
+
+# ── Install ────────────────────────────────────────────────────────────────────
+install_item() {
+  local display="$1" skill_id="$2" type="$3" source="$4" subpath="$5"
+  echo "▶ Installing: $display"
+
+  if [[ "$type" == "bundle" ]]; then
+    local repo_dir
+    repo_dir="$(ensure_repo "$source")"
+    local skills_dir="$repo_dir/$subpath"
+    for skill_dir in "$skills_dir"/*/; do
+      is_skill_dir "$skill_dir" || continue
+      local sid; sid="$(basename "$skill_dir")"
+      _install_skill_files "$sid" "$skill_dir"
+    done
+    return 0
+  fi
+
+  if [[ "$type" == "uipro" ]]; then
+    local ai
+    ai="$(uipro_ai_for_agent)"
+    _run_uipro init "$ai"
+    echo "  ✓ uipro init --ai $ai (restart your assistant to load)"
+    return 0
+  fi
+
+  if [[ "$type" == "plugin" ]]; then
+    if [[ "$AGENT" != "claude" ]]; then
+      echo "  ⚠ Plugins are only supported for Claude Code — skipping." >&2
+      return 0
+    fi
+    local marketplace_repo="$subpath"
+    local marketplace_key="${source#*@}"
+
+    local has_marketplace
+    has_marketplace=$(jq -r --arg k "$marketplace_key" '.extraKnownMarketplaces | has($k)' "$SETTINGS")
+    if [[ "$has_marketplace" == "false" ]]; then
+      jq --arg k "$marketplace_key" --arg repo "$marketplace_repo" \
+        '.extraKnownMarketplaces[$k] = {"source": {"source": "github", "repo": $repo}}' \
+        "$SETTINGS" > "${SETTINGS}.tmp" && mv "${SETTINGS}.tmp" "$SETTINGS"
+      echo "  + Marketplace registered: $marketplace_key"
+    fi
+
+    jq --arg p "$source" '.enabledPlugins[$p] = true' \
+      "$SETTINGS" > "${SETTINGS}.tmp" && mv "${SETTINGS}.tmp" "$SETTINGS"
+    echo "  ✓ Plugin enabled: $source (restart Claude Code to load)"
+    return 0
+  fi
+
+  # Skill: clone + copy
+  local repo_dir
+  repo_dir="$(ensure_repo "$source")"
+  local src="$repo_dir/$subpath"
+  if [[ ! -d "$src" ]]; then
+    echo "  ✗ Path not found in repo: $source/$subpath" >&2
+    return 1
+  fi
+  _install_skill_files "$skill_id" "$src"
+}
+
+_install_skill_files() {
+  local skill_id="$1" src="$2"
+  mkdir -p "$SKILLS_DIR"
+  rm -rf "$SKILLS_DIR/$skill_id"
+
+  if [[ "$AGENT" == "claude" ]]; then
+    # Claude Code only: real tree under .claude/skills/ (no .agents — avoids Cursor loading both)
+    cp -r "$src" "$SKILLS_DIR/$skill_id"
+    rm -rf "$SKILLS_DIR/$skill_id/.git"
+    echo "  ✓ $SKILLS_DIR/$skill_id"
+  else
+    # Codex uses .codex/skills; Cursor keeps its own project-local copy.
+    cp -r "$src" "$SKILLS_DIR/$skill_id"
+    rm -rf "$SKILLS_DIR/$skill_id/.git"
+    echo "  ✓ $SKILLS_DIR/$skill_id"
+  fi
+}
+
+# ── Remove ─────────────────────────────────────────────────────────────────────
+remove_item() {
+  local display="$1" skill_id="$2" type="$3" source="$4" subpath="${5:-}"
+  echo "▶ Removing: $display"
+
+  if [[ "$type" == "bundle" ]]; then
+    local cache_dir="$CACHE_DIR/$(echo "$source" | tr '/' '__')"
+    if [[ -d "$cache_dir/$subpath" ]]; then
+      for skill_dir in "$cache_dir/$subpath"/*/; do
+        is_skill_dir "$skill_dir" || continue
+        local sid; sid="$(basename "$skill_dir")"
+        rm -rf "$SKILLS_DIR/$sid"
+        echo "  ✓ removed $sid"
+      done
+    fi
+    return 0
+  fi
+
+  if [[ "$type" == "uipro" ]]; then
+    local path
+    path="$(uipro_marker_path "$skill_id")"
+    if [[ -d "$path" ]]; then
+      rm -rf "$path"
+      echo "  ✓ Removed $path"
+    else
+      echo "  (not found: $path)"
+    fi
+    return 0
+  fi
+
+  if [[ "$type" == "plugin" ]]; then
+    if [[ "$AGENT" != "claude" ]]; then
+      echo "  ⚠ Plugins are only supported for Claude Code — skipping." >&2
+      return 0
+    fi
+    local marketplace_key="${source#*@}"
+    jq --arg p "$source" 'del(.enabledPlugins[$p])' \
+      "$SETTINGS" > "${SETTINGS}.tmp" && mv "${SETTINGS}.tmp" "$SETTINGS"
+    jq --arg k "$marketplace_key" 'del(.extraKnownMarketplaces[$k])' \
+      "$SETTINGS" > "${SETTINGS}.tmp" && mv "${SETTINGS}.tmp" "$SETTINGS"
+    echo "  ✓ Plugin removed: $source"
+    return 0
+  fi
+
+  rm -rf "$SKILLS_DIR/$skill_id"
+  echo "  ✓ Removed: $skill_id"
+}
+
+# ── Agent selector ─────────────────────────────────────────────────────────────
+select_agent() {
+  local agents_list=("Claude Code" "Codex" "Cursor")
+  local agent_keys=("claude" "codex" "cursor")
+
+  local tmpfile
+  tmpfile="$(mktemp)"
+  printf '%s\n' "${agents_list[@]}" > "$tmpfile"
+
+  local selected
+  selected="$(fzf \
+    --no-multi \
+    --layout=reverse \
+    --header "Select AI agent  (Enter=confirm, ESC=cancel)" \
+    --prompt "Agent > " \
+    --height=40% \
+    --border=rounded \
+    --color="header:italic,pointer:cyan" \
+    < "$tmpfile")" || { rm -f "$tmpfile"; echo "Cancelled."; exit 0; }
+
+  rm -f "$tmpfile"
+  [[ -z "$selected" ]] && { echo "Cancelled."; exit 0; }
+
+  for i in "${!agents_list[@]}"; do
+    if [[ "${agents_list[$i]}" == "$selected" ]]; then
+      AGENT="${agent_keys[$i]}"
+      break
+    fi
+  done
+}
+
+select_component() {
+  local components_list=("Skills / plugins" "Instructions (AGENTS.md)")
+  local component_keys=("skills" "instructions")
+
+  local tmpfile
+  tmpfile="$(mktemp)"
+  printf '%s\n' "${components_list[@]}" > "$tmpfile"
+
+  local selected
+  selected="$(fzf \
+    --no-multi \
+    --layout=reverse \
+    --header "Select what to manage  (Enter=confirm, ESC=cancel)" \
+    --prompt "agent-kit > " \
+    --height=40% \
+    --border=rounded \
+    --color="header:italic,pointer:cyan" \
+    < "$tmpfile")" || { rm -f "$tmpfile"; echo "Cancelled."; exit 0; }
+
+  rm -f "$tmpfile"
+  [[ -z "$selected" ]] && { echo "Cancelled."; exit 0; }
+
+  for i in "${!components_list[@]}"; do
+    if [[ "${components_list[$i]}" == "$selected" ]]; then
+      COMPONENT="${component_keys[$i]}"
+      break
+    fi
+  done
+}
+
+template_marker_begin() {
+  echo "<!-- BEGIN agent-kit:$1 -->"
+}
+
+template_marker_end() {
+  echo "<!-- END agent-kit:$1 -->"
+}
+
+select_agents_template() {
+  local raw_lines=() display_lines=()
+
+  for entry in "${AGENTS_TEMPLATE_REGISTRY[@]}"; do
+    IFS='|' read -r display template_id source_path <<< "$entry"
+    display="$(trim "$display")"
+    template_id="$(trim "$template_id")"
+    source_path="$(trim "$source_path")"
+
+    local status="missing"
+    [[ -f "$source_path" ]] && status="available"
+
+    raw_lines+=("$display|$template_id|$source_path")
+    display_lines+=("$(printf '%-28s  [%s]  %s' "$display" "$status" "$source_path")")
+  done
+
+  local tmpfile
+  tmpfile="$(mktemp)"
+  printf '%s\n' "${display_lines[@]}" > "$tmpfile"
+
+  local selected
+  selected="$(fzf \
+    --no-multi \
+    --layout=reverse \
+    --header "Select AGENTS.md template  (Enter=confirm, ESC=cancel)" \
+    --prompt "Template > " \
+    --height=60% \
+    --border=rounded \
+    --color="header:italic,pointer:cyan" \
+    < "$tmpfile")" || { rm -f "$tmpfile"; echo "Cancelled."; return 1; }
+
+  rm -f "$tmpfile"
+  [[ -z "$selected" ]] && { echo "Nothing selected."; return 1; }
+
+  local selected_display
+  selected_display="$(echo "$selected" | cut -c1-28 | xargs)"
+
+  for raw in "${raw_lines[@]}"; do
+    IFS='|' read -r display template_id source_path <<< "$raw"
+    if [[ "$selected_display" == "$display" ]]; then
+      SELECTED_TEMPLATE_ID="$template_id"
+      SELECTED_TEMPLATE_FILE="$source_path"
+      return 0
+    fi
+  done
+
+  echo "Error: selected template not found" >&2
+  return 1
+}
+
+resolve_agents_template() {
+  local requested_id="$1"
+
+  for entry in "${AGENTS_TEMPLATE_REGISTRY[@]}"; do
+    IFS='|' read -r display template_id source_path <<< "$entry"
+    template_id="$(trim "$template_id")"
+    source_path="$(trim "$source_path")"
+    if [[ "$template_id" == "$requested_id" ]]; then
+      SELECTED_TEMPLATE_ID="$template_id"
+      SELECTED_TEMPLATE_FILE="$source_path"
+      return 0
+    fi
+  done
+
+  echo "Error: unknown AGENTS.md template '$requested_id'" >&2
+  return 1
+}
+
+install_agents_instructions() {
+  local template_id="$1" template_file="$2"
+  local project_agents="$PROJECT_DIR/AGENTS.md"
+
+  if [[ ! -f "$template_file" ]]; then
+    echo "Error: AGENTS.md template not found: $template_file" >&2
+    return 1
+  fi
+
+  if [[ ! -f "$project_agents" ]]; then
+    cp "$template_file" "$project_agents"
+    echo "✓ Created $project_agents from template '$template_id'"
+    return 0
+  fi
+
+  if cmp -s "$template_file" "$project_agents"; then
+    echo "✓ Template '$template_id' already installed in $project_agents"
+    return 0
+  fi
+
+  local begin_marker end_marker
+  begin_marker="$(template_marker_begin "$template_id")"
+  end_marker="$(template_marker_end "$template_id")"
+
+  if grep -Fq "$begin_marker" "$project_agents"; then
+    echo "✓ Template '$template_id' already appended to $project_agents"
+    return 0
+  fi
+
+  {
+    printf '\n\n---\n\n'
+    printf '%s\n\n' "$begin_marker"
+    cat "$template_file"
+    printf '\n%s\n' "$end_marker"
+  } >> "$project_agents"
+
+  echo "✓ Appended template '$template_id' to $project_agents"
+}
+
+list_agents_templates() {
+  echo "=== AGENTS.md Templates ==="
+  for entry in "${AGENTS_TEMPLATE_REGISTRY[@]}"; do
+    IFS='|' read -r display template_id source_path <<< "$entry"
+    display="$(trim "$display")"
+    template_id="$(trim "$template_id")"
+    source_path="$(trim "$source_path")"
+    local status="missing"
+    [[ -f "$source_path" ]] && status="available"
+    printf '%-28s  %-22s  %-10s  %s\n' "$display" "$template_id" "$status" "$source_path"
+  done
+}
+
+# ── Configure paths for selected agent ────────────────────────────────────────
+configure_agent_paths() {
+  case "$AGENT" in
+    claude)
+      SKILLS_DIR="$PROJECT_DIR/.claude/skills"
+      SETTINGS="$PROJECT_DIR/.claude/settings.local.json"
+      mkdir -p "$SKILLS_DIR"
+      [[ -f "$SETTINGS" ]] || echo '{"enabledPlugins":{},"extraKnownMarketplaces":{}}' > "$SETTINGS"
+      ;;
+    codex)
+      # Codex project skills live under .codex/skills.
+      SKILLS_DIR="$CODEX_DIR"
+      mkdir -p "$SKILLS_DIR"
+      ;;
+    cursor)
+      # Project-level: .cursor/skills/ (shared with repo)
+      # Global: ~/.cursor/skills/ — we default to project-level
+      SKILLS_DIR="$PROJECT_DIR/.cursor/skills"
+      mkdir -p "$SKILLS_DIR"
+      ;;
+  esac
+}
+
+# ── fzf picker ─────────────────────────────────────────────────────────────────
+run_picker() {
+  local mode="$1"  # install | remove
+
+  local raw_lines=() display_lines=()
+
+  for entry in "${REGISTRY[@]}"; do
+    IFS='|' read -r display skill_id type source subpath agents <<< "$entry"
+    display="$(trim "$display")"
+    skill_id="$(trim "$skill_id")"
+    type="$(trim "$type")"
+    source="$(trim "$source")"
+    subpath="$(trim "$subpath")"
+    agents="$(trim "$agents")"
+
+    # Skip entries not supported by the selected agent
+    entry_supports_agent "$agents" || continue
+
+    local status
+    status="$(item_status "$skill_id" "$type" "$source" "$subpath")"
+
+    # Filter by mode
+    if [[ "$mode" == "install" && "$status" == "installed" ]]; then continue; fi
+    if [[ "$mode" == "remove"  && "$status" != "installed" ]]; then continue; fi
+
+    local badge type_badge
+    case "$type" in
+      plugin) type_badge="plugin" ;;
+      bundle) type_badge="bundle" ;;
+      uipro)  type_badge="uipro" ;;
+      *)      type_badge="skill " ;;
+    esac
+    [[ "$status" == "installed" ]] && badge="✓ installed" || badge="○ available"
+
+    raw_lines+=("$display|$skill_id|$type|$source|$subpath|$status")
+    display_lines+=("$(printf '%-28s  [%s]  [%s]  %s' "$display" "$type_badge" "$badge" "$source")")
+  done
+
+  if [[ ${#display_lines[@]} -eq 0 ]]; then
+    echo "Nothing to $mode."
+    return 0
+  fi
+
+  local tmpfile
+  tmpfile="$(mktemp)"
+  printf '%s\n' "${display_lines[@]}" > "$tmpfile"
+
+  local agent_label
+  case "$AGENT" in
+    claude) agent_label="Claude Code" ;;
+    codex)  agent_label="Codex" ;;
+    cursor) agent_label="Cursor" ;;
+  esac
+
+  local header
+  [[ "$mode" == "install" ]] && header="[$agent_label] Select skills/plugins to INSTALL" \
+                              || header="[$agent_label] Select skills/plugins to REMOVE"
+
+  local selected
+  selected="$(fzf \
+    --multi \
+    --layout=reverse \
+    --header "$header  (Tab=multi, Enter=confirm, ESC=cancel)" \
+    --prompt "$(echo "$mode" | awk '{print toupper(substr($0,1,1)) substr($0,2)}') > " \
+    --height=80% \
+    --border=rounded \
+    --marker="►" \
+    --color="header:italic,marker:green,pointer:cyan" \
+    < "$tmpfile")" || { rm -f "$tmpfile"; echo "Cancelled."; return 0; }
+
+  rm -f "$tmpfile"
+  [[ -z "$selected" ]] && { echo "Nothing selected."; return 0; }
+
+  echo ""
+  while IFS= read -r sel_line; do
+    local sel_display
+    sel_display="$(echo "$sel_line" | cut -c1-28 | xargs)"
+
+    for raw in "${raw_lines[@]}"; do
+      IFS='|' read -r r_display r_skill_id r_type r_source r_subpath r_status <<< "$raw"
+      if [[ "$sel_display" == "$r_display" ]]; then
+        if [[ "$mode" == "install" ]]; then
+          install_item "$r_display" "$r_skill_id" "$r_type" "$r_source" "$r_subpath"
+        else
+          remove_item "$r_display" "$r_skill_id" "$r_type" "$r_source" "$r_subpath"
+        fi
+        break
+      fi
+    done
+  done <<< "$selected"
+
+  echo ""
+  case "$AGENT" in
+    claude) echo "Done. Restart Claude Code session to apply changes." ;;
+    codex)  echo "Done. Skills installed to $SKILLS_DIR" ;;
+    cursor) echo "Done. Skills installed to $SKILLS_DIR" ;;
+  esac
+}
+
+# ── Main ───────────────────────────────────────────────────────────────────────
+main() {
+  local cmd=""
+  local template_id=""
+  local template_file=""
+
+  if [[ $# -gt 0 ]]; then
+    case "${1:-}" in
+      skills|skill|plugins|plugin)
+        COMPONENT="skills"
+        shift
+        ;;
+      instructions|instruction|agents|agents.md|AGENTS.md)
+        COMPONENT="instructions"
+        shift
+        ;;
+    esac
+  fi
+
+  cmd="${1:-}"
+  local i=1
+  while [[ $i -le $# ]]; do
+    local arg="${!i}"
+    if [[ "$arg" == "--agent" ]]; then
+      i=$((i + 1))
+      AGENT="${!i}"
+    elif [[ "$arg" == "--template" || "$arg" == "--template-id" ]]; then
+      i=$((i + 1))
+      template_id="${!i}"
+    elif [[ "$arg" == "--template-file" ]]; then
+      i=$((i + 1))
+      template_file="${!i}"
+    elif [[ "$arg" != --* ]]; then
+      cmd="$arg"
+    fi
+    i=$((i + 1))
+  done
+
+  if [[ -z "$COMPONENT" ]]; then
+    if ! command -v fzf &>/dev/null; then
+      echo "Error: fzf required for interactive selection. Install: brew install fzf" >&2
+      exit 1
+    fi
+    select_component
+  fi
+
+  case "$COMPONENT" in
+    skills)
+      if ! command -v fzf &>/dev/null; then
+        echo "Error: fzf required. Install: brew install fzf" >&2
+        exit 1
+      fi
+      if ! command -v jq &>/dev/null; then
+        echo "Error: jq required. Install: brew install jq" >&2
+        exit 1
+      fi
+
+      if [[ -z "$AGENT" ]]; then
+        select_agent
+      fi
+
+      case "$AGENT" in
+        claude|codex|cursor) ;;
+        *)
+          echo "Error: unknown agent '$AGENT'. Use: claude, codex, cursor" >&2
+          exit 1
+          ;;
+      esac
+
+      configure_agent_paths
+      show_project_scope
+
+      case "$cmd" in
+        install|"") run_picker install ;;
+        remove|rm)  run_picker remove ;;
+        install-all)
+          for entry in "${REGISTRY[@]}"; do
+            IFS='|' read -r display skill_id type source subpath agents <<< "$entry"
+            display="$(trim "$display")"; skill_id="$(trim "$skill_id")"
+            type="$(trim "$type")"; source="$(trim "$source")"; subpath="$(trim "$subpath")"
+            agents="$(trim "$agents")"
+            entry_supports_agent "$agents" || continue
+            [[ "$type" == "bundle" ]] && continue
+            local status; status="$(item_status "$skill_id" "$type" "$source" "$subpath")"
+            [[ "$status" == "installed" ]] && continue
+            install_item "$display" "$skill_id" "$type" "$source" "$subpath"
+          done
+          echo ""; echo "Done."
+          ;;
+        remove-all)
+          for entry in "${REGISTRY[@]}"; do
+            IFS='|' read -r display skill_id type source subpath agents <<< "$entry"
+            display="$(trim "$display")"; skill_id="$(trim "$skill_id")"
+            type="$(trim "$type")"; source="$(trim "$source")"; subpath="$(trim "$subpath")"
+            agents="$(trim "$agents")"
+            entry_supports_agent "$agents" || continue
+            [[ "$type" == "bundle" ]] && continue
+            local status; status="$(item_status "$skill_id" "$type" "$source" "$subpath")"
+            [[ "$status" != "installed" ]] && continue
+            remove_item "$display" "$skill_id" "$type" "$source" "$subpath"
+          done
+          echo ""; echo "Done."
+          ;;
+        update)
+          echo "Updating installed skills/bundles (pulling latest from repos)..."
+          for entry in "${REGISTRY[@]}"; do
+            IFS='|' read -r display skill_id type source subpath agents <<< "$entry"
+            display="$(trim "$display")"; skill_id="$(trim "$skill_id")"
+            type="$(trim "$type")"; source="$(trim "$source")"; subpath="$(trim "$subpath")"
+            agents="$(trim "$agents")"
+            [[ "$type" == "plugin" ]] && continue
+            entry_supports_agent "$agents" || continue
+            local status; status="$(item_status "$skill_id" "$type" "$source" "$subpath")"
+            [[ "$status" != "installed" ]] && continue
+            if [[ "$type" == "uipro" ]]; then
+              echo "▶ Updating: $display (uipro)"
+              _run_uipro update "$(uipro_ai_for_agent)"
+            else
+              install_item "$display" "$skill_id" "$type" "$source" "$subpath"
+            fi
+          done
+          echo ""; echo "Done."
+          ;;
+        list)
+          echo "=== Skill/Plugin Status (agent: $AGENT) ==="
+          for entry in "${REGISTRY[@]}"; do
+            IFS='|' read -r display skill_id type source subpath agents <<< "$entry"
+            display="$(trim "$display")"
+            skill_id="$(trim "$skill_id")"
+            type="$(trim "$type")"; source="$(trim "$source")"; subpath="$(trim "$subpath")"
+            agents="$(trim "$agents")"
+            entry_supports_agent "$agents" || continue
+            status="$(item_status "$skill_id" "$type" "$source" "$subpath")"
+            printf '%-28s  %-8s  %s\n' "$display" "[$type]" "$status"
+          done
+          ;;
+        *)
+          echo "Usage: agent-kit skills [install|remove|update|list] [--agent claude|codex|cursor]"
+          ;;
+      esac
+      ;;
+    instructions)
+      show_project_scope
+      case "$cmd" in
+        install|append|"")
+          SELECTED_TEMPLATE_ID=""
+          SELECTED_TEMPLATE_FILE=""
+          if [[ -n "$template_file" ]]; then
+            SELECTED_TEMPLATE_FILE="$template_file"
+            SELECTED_TEMPLATE_ID="${template_id:-$(basename "$template_file" | tr '[:upper:]' '[:lower:]' | tr -cs '[:alnum:]' '-')}"
+            SELECTED_TEMPLATE_ID="${SELECTED_TEMPLATE_ID%-}"
+          elif [[ -n "$template_id" ]]; then
+            resolve_agents_template "$template_id"
+          else
+            if ! command -v fzf &>/dev/null; then
+              echo "Error: fzf required for template selection. Install: brew install fzf" >&2
+              exit 1
+            fi
+            select_agents_template
+          fi
+          install_agents_instructions "$SELECTED_TEMPLATE_ID" "$SELECTED_TEMPLATE_FILE"
+          ;;
+        list)
+          list_agents_templates
+          ;;
+        *)
+          echo "Usage: agent-kit instructions [install|list] [--template TEMPLATE_ID]"
+          echo "       agent-kit instructions install --template-file /path/to/AGENTS.md [--template-id id]"
+          ;;
+      esac
+      ;;
+    *)
+      echo "Usage: agent-kit [skills|instructions] ..."
+      echo "  skills        Manage project skills/plugins"
+      echo "  instructions  Install or append AGENTS.md templates"
+      ;;
+  esac
+}
+
+main "$@"
